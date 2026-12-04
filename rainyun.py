@@ -2068,18 +2068,20 @@ def init_selenium(account_id: str, proxy: str = None):
     clean_browser = os.getenv("CLEAN_BROWSER", "true").lower() != "false"
     if clean_browser:
         # 保留真实浏览器特征：关闭 AutomationControlled，移除 enable-automation 开关。
-        # Cap 的 instrumentation 会检测 Selenium/CDP/stealth 篡改，干净模式尽量不做这些。
         ops.add_argument("--disable-blink-features=AutomationControlled")
         ops.add_experimental_option("excludeSwitches", ["enable-automation"])
         ops.add_experimental_option("useAutomationExtension", False)
+        
+    # 基础安全参数（无论在什么环境都需要，特别是容器环境）
     ops.add_argument("--no-sandbox")
-    ops.add_argument("--disable-dev-shm-usage")  # Docker 环境优化
+    ops.add_argument("--disable-dev-shm-usage")
     ops.add_argument("--disable-extensions")
     ops.add_argument("--disable-plugins")
+    
     # 开启性能日志：页面加载超时时可 dump 网络时间线，定位是 DNS/TTFB/资源下载哪个环节卡住
     ops.set_capability("goog:loggingPrefs", {"performance": "ALL"})
+    
     # 页面加载策略用 eager：DOMContentLoaded 即返回，不等慢子资源挂起卡满超时造成假失败；
-    # 后续流程靠 WebDriverWait 等元素渲染，不依赖 load 事件
     ops.page_load_strategy = "eager"
     
     # 配置代理
@@ -2093,25 +2095,31 @@ def init_selenium(account_id: str, proxy: str = None):
     else:
         user_agent = get_random_user_agent(account_id)
         ops.add_argument(f"--user-agent={user_agent}")
-        logger.info(f"使用 User-Agent: {user_agent[:50]}...")  # 只显示前50个字符
+        logger.info(f"使用 User-Agent: {user_agent[:50]}...")
     
-    
-    if debug:
+    # 检查 debug 变量是否在全局定义，防止 NameError
+    if 'debug' in globals() and debug:
         ops.add_experimental_option("detach", True)
     
-    # 设置窗口大小（干净模式下控制在常见 Xvfb 屏幕内，避免触发 window_exceeds_screen）
+    # 设置窗口大小
     ops.add_argument("--window-size=1280,900" if clean_browser else "--window-size=1920,1080")
     
+    # 判断是否为 Linux 环境 (GitHub Actions, Docker 等)
+    import platform
+    linux = platform.system() == "Linux"
+    
     if linux:
-        if not clean_browser:
+        # ★ 关键修复：如果没有 DISPLAY 环境变量，无论 CLEAN_BROWSER 是啥，都必须开启无头模式！
+        if not os.environ.get("DISPLAY"):
+            logger.info("检测到无 DISPLAY 环境 (服务器/CI)，强制启用 Headless 无头模式")
+            ops.add_argument("--headless=new")
+            ops.add_argument("--disable-gpu")
+        elif not clean_browser:
+            # 有 DISPLAY 但强制非干净模式，依然使用旧版 headless
             ops.add_argument("--headless")
             ops.add_argument("--disable-gpu")
-        elif not os.environ.get("DISPLAY"):
-            logger.warning("CLEAN_BROWSER 在 Linux 下需要 DISPLAY/Xvfb，Chrome 可能无法启动")
 
         # 检测 ChromeDriver 路径
-        # 仅 Docker 使用固定路径 /usr/bin/chromedriver；Actions runner 预装的同名文件
-        # 版本与 setup-chrome 装的 Chrome 不一致，故仅 /.dockerenv 存在时才用
         chromedriver_path = "/usr/bin/chromedriver"
 
         if os.path.exists("/.dockerenv") and os.path.exists(chromedriver_path):
@@ -2122,17 +2130,14 @@ def init_selenium(account_id: str, proxy: str = None):
             service = Service()
         
         driver = webdriver.Chrome(service=service, options=ops)
-        # 限制页面加载时间：慢代理下防止 driver.get() 无限阻塞
         driver.set_page_load_timeout(30)
         return driver
     else:
-        # Windows 环境
-        # 使用 Selenium Manager 自动处理驱动下载和路径匹配
+        # Windows / macOS 环境
         service = Service()
         driver = webdriver.Chrome(service=service, options=ops)
         driver.set_page_load_timeout(30)
         return driver
-
 
 def download_image(url, filename, user_agent=None):
     # 延迟导入requests模块
